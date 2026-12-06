@@ -1,16 +1,20 @@
 #!/bin/sh
 # Install a minimal, procd-managed Tailscale runtime for OpenWrt.
 # The official Tailscale binaries live in /tmp; identity and ancillary state
-# remain persistent. No third-party mirror or automatic updater is used.
-# Updating is an explicit, exact-version operation: --update X.Y.Z. OpenWrt's
+# remain persistent. By default, no third-party mirror is used and the runtime
+# resolves, SHA-256-verifies, and installs the latest official stable release
+# from pkgs.tailscale.com on every boot and service restart (falling back to
+# the last known-good release if a new release fails verification). To pin an
+# exact version instead, use --update X.Y.Z (or set TAILSCALE_VERSION=X.Y.Z on
+# initial install); pass --update latest to resume tracking latest. OpenWrt's
 # opkg and apk package managers are both supported. UDP GRO forwarding is an
 # explicit opt-in: --enable-udp-gro. A foreign legacy OpenWrt service can be
 # replaced without logging the node out by explicitly passing --adopt-legacy.
 
 set -eu
 
-INSTALLER_VERSION="2026.08.11-4"
-DEFAULT_TAILSCALE_VERSION="${TAILSCALE_VERSION:-1.102.2}"
+INSTALLER_VERSION="2026.12.05-1"
+DEFAULT_TAILSCALE_VERSION="${TAILSCALE_VERSION:-latest}"
 INIT_SCRIPT="/etc/init.d/tailscale"
 FETCHER="/usr/libexec/tailscale-ram-fetch"
 RUNNER="/usr/libexec/tailscale-ram-run"
@@ -40,14 +44,20 @@ tailscale-ram installer $INSTALLER_VERSION
 
 Usage:
   sh $0 [--enable-udp-gro]
-      Install or repair the managed RAM runtime. An existing version pin is
-      preserved; a new installation starts at $DEFAULT_TAILSCALE_VERSION.
+      Install or repair the managed RAM runtime. New installations default to
+      '$DEFAULT_TAILSCALE_VERSION' (set TAILSCALE_VERSION=X.Y.Z to pin on first
+      install). When tracking 'latest', the latest official stable release is
+      fetched from pkgs.tailscale.com and verified on every boot and service
+      restart. Intentional pins created with --update X.Y.Z are preserved;
+      unpinned exact versions from older installer revisions are migrated to
+      'latest' with the prior version retained as a fallback.
       On first installation, Tailscale is brought up with SSH and exit-node
       advertisement enabled, Tailscale DNS disabled, and netfilter mode on.
 
-  sh $0 --update X.Y.Z [--enable-udp-gro]
-      Explicitly fetch, verify, pin, and activate exactly X.Y.Z. There is no
-      automatic update mode and no implicit "latest" resolution.
+  sh $0 --update <latest|X.Y.Z> [--enable-udp-gro]
+      Fetch, verify, configure, and activate either the latest official stable
+      release ('latest', updating automatically on reboot/restart) or an exact
+      pinned version ('X.Y.Z').
 
   sh $0 --adopt-legacy [--enable-udp-gro]
       Safely replace a running legacy OpenWrt Tailscale service while retaining
@@ -76,7 +86,7 @@ while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--update)
 			[ "$ACTION" != "update" ] || die "--update may be specified only once"
-			[ "$#" -ge 2 ] || die "--update requires an exact X.Y.Z version"
+			[ "$#" -ge 2 ] || die "--update requires 'latest' or an exact X.Y.Z version"
 			ACTION="update"
 			REQUESTED_VERSION="$2"
 			shift 2
@@ -148,19 +158,52 @@ install_packages() {
 	esac
 }
 
-validate_version() {
+is_valid_exact_version() {
 	version_to_check="$1"
 	case "$version_to_check" in
-		"" | *[!0-9.]* | .* | *. | *..*)
-			die "invalid stable version: $version_to_check"
-			;;
+		"" | *[!0-9.]* | .* | *. | *..*) return 1 ;;
 	esac
-	[ "$(printf '%s\n' "$version_to_check" | awk -F. 'NF == 3 { print "yes" }')" = "yes" ] ||
-		die "version must have the exact stable form X.Y.Z: $version_to_check"
+	[ "$(printf '%s\n' "$version_to_check" | awk -F. 'NF == 3 { print "yes" }')" = "yes" ]
 }
 
-validate_version "$DEFAULT_TAILSCALE_VERSION"
-[ "$ACTION" != "update" ] || validate_version "$REQUESTED_VERSION"
+validate_version_spec() {
+	version_to_check="$1"
+	[ "$version_to_check" = "latest" ] && return 0
+	is_valid_exact_version "$version_to_check" ||
+		die "version must be 'latest' or the exact stable form X.Y.Z: $version_to_check"
+}
+
+read_installed_version() {
+	installed_ver=""
+	if [ -f /tmp/tailscale-ram/installed-version ]; then
+		installed_ver="$(awk -F: 'NR == 1 { print $1 }' /tmp/tailscale-ram/installed-version 2>/dev/null || true)"
+	elif [ -x /tmp/tailscale ]; then
+		installed_ver="$(/tmp/tailscale version 2>/dev/null | sed -n '1p' || true)"
+	fi
+	if is_valid_exact_version "$installed_ver"; then
+		printf '%s\n' "$installed_ver"
+	fi
+}
+
+write_last_version() {
+	last_ver_dir="$1"
+	last_ver_value="$2"
+	is_valid_exact_version "$last_ver_value" || return 0
+	mkdir -p "$last_ver_dir"
+	chmod 0700 "$last_ver_dir"
+	last_ver_file="$last_ver_dir/last-version"
+	if [ "$(cat "$last_ver_file" 2>/dev/null || true)" = "$last_ver_value" ]; then
+		return 0
+	fi
+	last_ver_tmp="$last_ver_file.new.$$"
+	if printf '%s\n' "$last_ver_value" > "$last_ver_tmp" 2>/dev/null; then
+		chmod 0600 "$last_ver_tmp" 2>/dev/null || true
+		mv "$last_ver_tmp" "$last_ver_file" 2>/dev/null || rm -f "$last_ver_tmp"
+	fi
+}
+
+validate_version_spec "$DEFAULT_TAILSCALE_VERSION"
+[ "$ACTION" != "update" ] || validate_version_spec "$REQUESTED_VERSION"
 
 if [ -e "$INIT_SCRIPT" ] && ! grep -q "$MANAGED_MARKER" "$INIT_SCRIPT" 2>/dev/null; then
 	if [ "$ADOPT_LEGACY" = "1" ]; then
@@ -176,19 +219,56 @@ if [ "$IS_ADOPTION" = "1" ] && [ -f "$UCI_CONFIG" ]; then
 	die "$UCI_CONFIG already exists beside a foreign init script; resolve this partial installation before adoption"
 fi
 
+CURRENT_VERSION=""
+CURRENT_PINNED=""
+MIGRATED_FROM_PIN=""
+SEED_LAST_VERSION=""
+VERSION_PINNED="0"
+
 if [ "$ACTION" = "update" ]; then
 	[ -f "$UCI_CONFIG" ] && [ -f "$INIT_SCRIPT" ] ||
 		die "no managed RAM installation found; run this script without --update first"
 	CURRENT_VERSION="$(uci -q get tailscale-ram.main.version || true)"
-	[ -n "$CURRENT_VERSION" ] || die "the existing Tailscale version pin is missing"
-	validate_version "$CURRENT_VERSION"
+	CURRENT_PINNED="$(uci -q get tailscale-ram.main.pinned || true)"
+	[ -n "$CURRENT_VERSION" ] || die "the existing Tailscale version setting is missing"
+	validate_version_spec "$CURRENT_VERSION"
 	TAILSCALE_VERSION="$REQUESTED_VERSION"
+	if [ "$TAILSCALE_VERSION" = "latest" ]; then
+		VERSION_PINNED="0"
+		[ "$CURRENT_VERSION" = "latest" ] || SEED_LAST_VERSION="$CURRENT_VERSION"
+	else
+		VERSION_PINNED="1"
+	fi
 elif [ -f "$UCI_CONFIG" ]; then
-	TAILSCALE_VERSION="$(uci -q get tailscale-ram.main.version || true)"
-	[ -n "$TAILSCALE_VERSION" ] || die "the existing Tailscale version pin is missing"
-	validate_version "$TAILSCALE_VERSION"
+	CURRENT_VERSION="$(uci -q get tailscale-ram.main.version || true)"
+	CURRENT_PINNED="$(uci -q get tailscale-ram.main.pinned || true)"
+	if [ -z "$CURRENT_VERSION" ]; then
+		TAILSCALE_VERSION="latest"
+		VERSION_PINNED="0"
+	else
+		validate_version_spec "$CURRENT_VERSION"
+		if [ "$CURRENT_VERSION" = "latest" ]; then
+			TAILSCALE_VERSION="latest"
+			VERSION_PINNED="0"
+		elif [ "$CURRENT_PINNED" = "1" ]; then
+			TAILSCALE_VERSION="$CURRENT_VERSION"
+			VERSION_PINNED="1"
+		else
+			# Migrate configs written by older installer revisions that
+			# hardcoded an exact default version instead of tracking latest.
+			MIGRATED_FROM_PIN="$CURRENT_VERSION"
+			SEED_LAST_VERSION="$CURRENT_VERSION"
+			TAILSCALE_VERSION="latest"
+			VERSION_PINNED="0"
+		fi
+	fi
 else
 	TAILSCALE_VERSION="$DEFAULT_TAILSCALE_VERSION"
+	if [ "$TAILSCALE_VERSION" = "latest" ]; then
+		VERSION_PINNED="0"
+	else
+		VERSION_PINNED="1"
+	fi
 fi
 
 WANT_UDP_GRO="$ENABLE_UDP_GRO"
@@ -587,6 +667,7 @@ if [ ! -f "$UCI_CONFIG" ]; then
 	cat > "$UCI_CONFIG" <<EOF
 config tailscale 'main'
 	option version '$TAILSCALE_VERSION'
+	option pinned '$VERSION_PINNED'
 	option port '$MANAGED_PORT'
 	option state_file '$MANAGED_STATE_FILE'
 	option state_dir '$MANAGED_STATE_DIR'
@@ -609,16 +690,30 @@ fi
 cat > "$FETCHER" <<'EOF'
 #!/bin/sh
 # tailscale-ram-managed
-# Fetch and atomically install one exact official stable release into /tmp.
+# Resolve (when 'latest'), verify, and atomically install an official stable
+# Tailscale release from pkgs.tailscale.com into /tmp.
 
 set -eu
 
-VERSION="$1"
+log() {
+	logger -t tailscale-ram "$*"
+	echo "tailscale-ram: $*"
+}
+
+[ "$#" -ge 1 ] || {
+	log "missing version argument"
+	exit 1
+}
+
+REQUESTED_VERSION="$1"
 DEST_DIR="${2:-/tmp}"
 WORK_ROOT="/tmp/tailscale-ram"
-ARCHIVE="$WORK_ROOT/tailscale.tgz"
-CHECKSUM_FILE="$WORK_ROOT/tailscale.tgz.sha256"
-STAGE="$WORK_ROOT/stage"
+TMP_WORK="$WORK_ROOT/work.$$"
+MANIFEST_FILE="$TMP_WORK/stable-manifest"
+ARCHIVE="$TMP_WORK/tailscale.tgz"
+CHECKSUM_FILE="$TMP_WORK/tailscale.tgz.sha256"
+STAGE="$TMP_WORK/stage"
+STABLE_BASE_URL="https://pkgs.tailscale.com/stable"
 if [ "$DEST_DIR" = "/tmp" ]; then
 	VERSION_STAMP="$WORK_ROOT/installed-version"
 else
@@ -631,9 +726,96 @@ fi
 CLI_BIN="$DEST_DIR/tailscale"
 DAEMON_BIN="$DEST_DIR/tailscaled"
 
-log() {
-	logger -t tailscale-ram "$*"
-	echo "tailscale-ram: $*"
+is_valid_version() {
+	v="$1"
+	case "$v" in
+		"" | *[!0-9.]* | .* | *. | *..*) return 1 ;;
+	esac
+	[ "$(printf '%s\n' "$v" | awk -F. 'NF == 3 { print "yes" }')" = "yes" ]
+}
+
+if [ "$REQUESTED_VERSION" != "latest" ] && ! is_valid_version "$REQUESTED_VERSION"; then
+	log "invalid requested version: $REQUESTED_VERSION"
+	exit 1
+fi
+
+IS_GNU_WGET=0
+if wget --version 2>/dev/null | sed -n '1p' | grep -q 'GNU Wget'; then
+	IS_GNU_WGET=1
+fi
+
+download_file() {
+	dl_timeout="$1"
+	dl_url="$2"
+	dl_dest="$3"
+	if [ "$IS_GNU_WGET" = "1" ]; then
+		wget -q --tries=1 -T "$dl_timeout" -O "$dl_dest" "$dl_url"
+	else
+		wget -q -T "$dl_timeout" -O "$dl_dest" "$dl_url"
+	fi
+}
+
+extract_tarball_version() {
+	awk -v arch="$2" '
+		{
+			pattern = "tailscale_[0-9]+\\.[0-9]+\\.[0-9]+_" arch "\\.tgz"
+			if (match($0, pattern)) {
+				s = substr($0, RSTART, RLENGTH)
+				sub(/^tailscale_/, "", s)
+				sub("_" arch "\\.tgz$", "", s)
+				print s
+				exit
+			}
+		}
+	' "$1"
+}
+
+extract_json_field_version() {
+	awk -v field="$2" '
+		{
+			pattern = "\"" field "\"[ \t\r\n]*:[ \t\r\n]*\"[0-9]+\\.[0-9]+\\.[0-9]+\""
+			if (match($0, pattern)) {
+				s = substr($0, RSTART, RLENGTH)
+				sub(/^.*:[ \t\r\n]*"/, "", s)
+				sub(/"$/, "", s)
+				print s
+				exit
+			}
+		}
+	' "$1"
+}
+
+resolve_latest_version() {
+	target_arch="$1"
+	resolved=""
+	got_response=0
+
+	rm -f "$MANIFEST_FILE"
+	if download_file 30 "${STABLE_BASE_URL}/?mode=json&os=linux" "$MANIFEST_FILE" &&
+	   [ -s "$MANIFEST_FILE" ]; then
+		got_response=1
+		resolved="$(extract_tarball_version "$MANIFEST_FILE" "$target_arch" || true)"
+		if ! is_valid_version "$resolved"; then
+			resolved="$(extract_json_field_version "$MANIFEST_FILE" "TarballsVersion" || true)"
+		fi
+	fi
+
+	if ! is_valid_version "$resolved"; then
+		rm -f "$MANIFEST_FILE"
+		if download_file 30 "${STABLE_BASE_URL}/" "$MANIFEST_FILE" &&
+		   [ -s "$MANIFEST_FILE" ]; then
+			got_response=1
+			resolved="$(extract_tarball_version "$MANIFEST_FILE" "$target_arch" || true)"
+		fi
+	fi
+
+	rm -f "$MANIFEST_FILE"
+	if is_valid_version "$resolved"; then
+		printf '%s\n' "$resolved"
+		return 0
+	fi
+	[ "$got_response" = "1" ] && return 2
+	return 1
 }
 
 detect_arch() {
@@ -661,8 +843,8 @@ detect_arch() {
 }
 
 safe_clear_downloads() {
-	rm -f "$ARCHIVE" "$CHECKSUM_FILE" "$VERSION_STAMP.new"
-	[ ! -d "$STAGE" ] || rm -rf "$STAGE"
+	rm -f "$VERSION_STAMP.new.$$"
+	[ ! -d "$TMP_WORK" ] || rm -rf "$TMP_WORK"
 }
 
 ARCH="$(detect_arch)" || {
@@ -670,51 +852,81 @@ ARCH="$(detect_arch)" || {
 	exit 1
 }
 
+trap safe_clear_downloads EXIT INT TERM
+
+if [ "$REQUESTED_VERSION" = "latest" ]; then
+	mkdir -p "$TMP_WORK"
+	set +e
+	VERSION="$(resolve_latest_version "$ARCH")"
+	RESOLVE_RC=$?
+	set -e
+	if [ "$RESOLVE_RC" -ne 0 ]; then
+		log "failed to resolve latest official stable version for ${ARCH} from pkgs.tailscale.com"
+		exit "$RESOLVE_RC"
+	fi
+else
+	VERSION="$REQUESTED_VERSION"
+fi
+
 if [ -x "$CLI_BIN" ] && [ -x "$DAEMON_BIN" ] &&
    [ "$(cat "$VERSION_STAMP" 2>/dev/null || true)" = "${VERSION}:${ARCH}" ]; then
 	exit 0
 fi
 
-BASE_URL="https://pkgs.tailscale.com/stable/tailscale_${VERSION}_${ARCH}.tgz"
+BASE_URL="${STABLE_BASE_URL}/tailscale_${VERSION}_${ARCH}.tgz"
 PACKAGE_DIR="$STAGE/tailscale_${VERSION}_${ARCH}"
 
 safe_clear_downloads
 mkdir -p "$STAGE" "$DEST_DIR"
-trap safe_clear_downloads EXIT INT TERM
 
-log "downloading official Tailscale ${VERSION} for ${ARCH}"
-wget -q -O "$ARCHIVE" "$BASE_URL"
-wget -q -O "$CHECKSUM_FILE" "${BASE_URL}.sha256"
-
-EXPECTED="$(awk 'NR == 1 { print $1 }' "$CHECKSUM_FILE")"
-ACTUAL="$(sha256sum "$ARCHIVE" | awk '{ print $1 }')"
-[ -n "$EXPECTED" ] && [ "$ACTUAL" = "$EXPECTED" ] || {
-	log "SHA-256 verification failed"
+if [ "$REQUESTED_VERSION" = "latest" ]; then
+	log "downloading latest official Tailscale ${VERSION} for ${ARCH}"
+else
+	log "downloading official Tailscale ${VERSION} for ${ARCH}"
+fi
+if ! download_file 60 "$BASE_URL" "$ARCHIVE" || [ ! -s "$ARCHIVE" ]; then
+	log "failed to download ${BASE_URL}"
+	[ "$REQUESTED_VERSION" = "latest" ] && exit 2
 	exit 1
+fi
+if ! download_file 30 "${BASE_URL}.sha256" "$CHECKSUM_FILE" || [ ! -s "$CHECKSUM_FILE" ]; then
+	log "failed to download ${BASE_URL}.sha256"
+	[ "$REQUESTED_VERSION" = "latest" ] && exit 2
+	exit 1
+fi
+
+EXPECTED="$(awk 'NR == 1 { sub(/\r$/, "", $1); print tolower($1) }' "$CHECKSUM_FILE")"
+ACTUAL="$(sha256sum "$ARCHIVE" | awk '{ print tolower($1) }')"
+[ -n "$EXPECTED" ] && [ "${#EXPECTED}" -eq 64 ] && [ "$ACTUAL" = "$EXPECTED" ] || {
+	log "SHA-256 verification failed for Tailscale ${VERSION} (${ARCH})"
+	exit 2
 }
 
-tar -xzf "$ARCHIVE" -C "$STAGE"
+if ! tar -xzf "$ARCHIVE" -C "$STAGE"; then
+	log "failed to extract official archive for Tailscale ${VERSION} (${ARCH})"
+	exit 2
+fi
 [ -x "$PACKAGE_DIR/tailscale" ] && [ -x "$PACKAGE_DIR/tailscaled" ] || {
 	log "official archive did not contain the expected binaries"
-	exit 1
+	exit 2
 }
 
 REPORTED_VERSION="$("$PACKAGE_DIR/tailscale" version 2>/dev/null | sed -n '1p')"
 [ "$REPORTED_VERSION" = "$VERSION" ] || {
 	log "binary reports version '$REPORTED_VERSION', expected '$VERSION'"
-	exit 1
+	exit 2
 }
 
 # All paths are on tmpfs, so each rename is atomic. A currently running old
 # daemon keeps its old executable inode until the subsequent service restart.
+chmod 0755 "$PACKAGE_DIR/tailscale" "$PACKAGE_DIR/tailscaled"
 mv "$PACKAGE_DIR/tailscale" "$CLI_BIN"
 mv "$PACKAGE_DIR/tailscaled" "$DAEMON_BIN"
-chmod 0755 "$CLI_BIN" "$DAEMON_BIN"
-printf '%s\n' "${VERSION}:${ARCH}" > "$VERSION_STAMP.new"
-mv "$VERSION_STAMP.new" "$VERSION_STAMP"
+printf '%s\n' "${VERSION}:${ARCH}" > "$VERSION_STAMP.new.$$"
+mv "$VERSION_STAMP.new.$$" "$VERSION_STAMP"
 safe_clear_downloads
 trap - EXIT INT TERM
-log "verified official Tailscale ${VERSION} installed in /tmp"
+log "verified official Tailscale ${VERSION} installed in ${DEST_DIR}"
 EOF
 
 cat > "$GRO_HELPER" <<'EOF'
@@ -829,16 +1041,49 @@ GRO_HELPER="/usr/libexec/tailscale-ram-udp-gro"
 CLI_BIN="/tmp/tailscale"
 DAEMON_BIN="/tmp/tailscaled"
 SOCKET="/var/run/tailscale/tailscaled.sock"
+LAST_VERSION_FILE="$STATE_DIR/last-version"
 DAEMON_PID=""
 GUARD_PID=""
+SLEEP_PID=""
 
 log() {
 	logger -t tailscale-ram "$*"
 	echo "tailscale-ram: $*"
 }
 
+is_valid_version() {
+	v="$1"
+	case "$v" in
+		"" | *[!0-9.]* | .* | *. | *..*) return 1 ;;
+	esac
+	[ "$(printf '%s\n' "$v" | awk -F. 'NF == 3 { print "yes" }')" = "yes" ]
+}
+
+record_last_version() {
+	installed_ver="$1"
+	is_valid_version "$installed_ver" || return 0
+	current_recorded="$(sed -n '1p' "$LAST_VERSION_FILE" 2>/dev/null || true)"
+	[ "$current_recorded" = "$installed_ver" ] && return 0
+	tmp_ver_file="$LAST_VERSION_FILE.new.$$"
+	if printf '%s\n' "$installed_ver" > "$tmp_ver_file" 2>/dev/null; then
+		chmod 0600 "$tmp_ver_file" 2>/dev/null || true
+		mv "$tmp_ver_file" "$LAST_VERSION_FILE" 2>/dev/null || rm -f "$tmp_ver_file"
+	fi
+}
+
+sleep_interruptible() {
+	sleep "$1" &
+	SLEEP_PID=$!
+	wait "$SLEEP_PID" 2>/dev/null || true
+	SLEEP_PID=""
+}
+
 terminate() {
 	trap - INT TERM
+	if [ -n "$SLEEP_PID" ]; then
+		kill -TERM "$SLEEP_PID" 2>/dev/null || true
+		wait "$SLEEP_PID" 2>/dev/null || true
+	fi
 	if [ -n "$GUARD_PID" ]; then
 		kill -TERM "$GUARD_PID" 2>/dev/null || true
 		wait "$GUARD_PID" 2>/dev/null || true
@@ -857,16 +1102,53 @@ mkdir -p "$WORK_ROOT" "$STATE_DIR" "$(dirname "$STATE_FILE")" /var/run/tailscale
 chmod 0700 "$STATE_DIR" /var/run/tailscale
 [ ! -f "$STATE_FILE" ] || chmod 0600 "$STATE_FILE"
 
-if [ ! -x "$CLI_BIN" ] || [ ! -x "$DAEMON_BIN" ] ||
-   ! "$CLI_BIN" version 2>/dev/null | sed -n '1p' | grep -qxF "$VERSION"; then
+if [ "$VERSION" = "latest" ]; then
+	if [ -x "$CLI_BIN" ] && [ -x "$DAEMON_BIN" ]; then
+		if ! "$FETCHER" latest; then
+			log "could not refresh latest Tailscale release; continuing with existing /tmp binaries"
+		fi
+	else
+		FALLBACK_VERSION="$(sed -n '1p' "$LAST_VERSION_FILE" 2>/dev/null || true)"
+		is_valid_version "$FALLBACK_VERSION" || FALLBACK_VERSION=""
+		ATTEMPT=1
+		DELAY=5
+		while :; do
+			set +e
+			"$FETCHER" latest
+			FETCH_RC=$?
+			set -e
+			[ "$FETCH_RC" -eq 0 ] && break
+			if [ "$ATTEMPT" -ge 4 ] && [ -n "$FALLBACK_VERSION" ]; then
+				log "latest release fetch failed on attempt ${ATTEMPT}; trying last known-good version ${FALLBACK_VERSION}"
+				if "$FETCHER" "$FALLBACK_VERSION"; then
+					if [ "$FETCH_RC" -eq 1 ] && "$FETCHER" latest; then
+						log "latest release became reachable; switched from fallback ${FALLBACK_VERSION} to latest"
+					else
+						log "started with fallback version ${FALLBACK_VERSION}; version remains 'latest' for next restart/reboot"
+					fi
+					break
+				fi
+			fi
+			log "download or verification failed (attempt ${ATTEMPT}); retrying in ${DELAY}s"
+			sleep_interruptible "$DELAY"
+			ATTEMPT=$((ATTEMPT + 1))
+			[ "$DELAY" -ge 60 ] || DELAY=$((DELAY * 2))
+			[ "$DELAY" -le 60 ] || DELAY=60
+		done
+	fi
+elif [ ! -x "$CLI_BIN" ] || [ ! -x "$DAEMON_BIN" ] ||
+     ! "$CLI_BIN" version 2>/dev/null | sed -n '1p' | grep -qxF "$VERSION"; then
 	DELAY=5
 	while ! "$FETCHER" "$VERSION"; do
 		log "download or verification failed; retrying in ${DELAY}s"
-		sleep "$DELAY"
+		sleep_interruptible "$DELAY"
 		[ "$DELAY" -ge 60 ] || DELAY=$((DELAY * 2))
 		[ "$DELAY" -le 60 ] || DELAY=60
 	done
 fi
+
+ACTIVE_VERSION="$("$CLI_BIN" version 2>/dev/null | sed -n '1p' || true)"
+record_last_version "$ACTIVE_VERSION"
 
 if [ "$UDP_GRO" = "1" ]; then
 	"$GRO_HELPER" ||
@@ -928,14 +1210,14 @@ start_service() {
 	local version port state_file state_dir passwall_compat udp_gro
 
 	config_load tailscale-ram
-	config_get version main version
+	config_get version main version latest
 	config_get port main port 41641
 	config_get state_file main state_file /etc/config/tailscaled.state
 	config_get state_dir main state_dir /etc/tailscale
 	config_get passwall_compat main passwall_compat 1
 	config_get udp_gro main udp_gro 0
 
-	[ -n "$version" ] || return 1
+	[ -n "$version" ] || version="latest"
 
 	procd_open_instance
 	procd_set_param command /usr/libexec/tailscale-ram-run \
@@ -1276,6 +1558,19 @@ done
 # remains available until reboot.
 rm -f /usr/local/bin/tailscale /usr/local/bin/tailscaled
 
+ADOPTED_VERSION="$(/tmp/tailscale version 2>/dev/null | sed -n '1p' || true)"
+case "$ADOPTED_VERSION" in
+	"" | *[!0-9.]* | .* | *. | *..*) ;;
+	*)
+		if [ "$(printf '%s\n' "$ADOPTED_VERSION" | awk -F. 'NF == 3 { print "yes" }')" = "yes" ]; then
+			printf '%s\n' "$ADOPTED_VERSION" > "$NEW_STATE_DIR/last-version.new" 2>/dev/null &&
+				chmod 0600 "$NEW_STATE_DIR/last-version.new" 2>/dev/null &&
+				mv "$NEW_STATE_DIR/last-version.new" "$NEW_STATE_DIR/last-version" 2>/dev/null ||
+				rm -f "$NEW_STATE_DIR/last-version.new"
+		fi
+		;;
+esac
+
 uci -q set tailscale-ram.main.default_up_done='1'
 uci -q set tailscale-ram.main.legacy_adopted='1'
 uci -q commit tailscale-ram
@@ -1318,26 +1613,61 @@ fi
 
 "$INIT_SCRIPT" enable
 
+PREVIOUS_INSTALLED_VERSION="$(read_installed_version)"
+
+if [ -n "$SEED_LAST_VERSION" ] && [ ! -s "$MANAGED_STATE_DIR/last-version" ]; then
+	write_last_version "$MANAGED_STATE_DIR" "$SEED_LAST_VERSION"
+fi
+
+restore_previous_update_state() {
+	uci -q set "tailscale-ram.main.version=$CURRENT_VERSION" || true
+	if [ -n "$CURRENT_PINNED" ]; then
+		uci -q set "tailscale-ram.main.pinned=$CURRENT_PINNED" || true
+	else
+		uci -q delete tailscale-ram.main.pinned || true
+	fi
+	uci -q commit tailscale-ram || true
+	if [ -n "$PREVIOUS_INSTALLED_VERSION" ]; then
+		"$FETCHER" "$PREVIOUS_INSTALLED_VERSION" >/dev/null 2>&1 || true
+	else
+		"$FETCHER" "$CURRENT_VERSION" >/dev/null 2>&1 || true
+	fi
+}
+
 if [ "$ACTION" = "update" ]; then
 	# Verify the complete candidate while the current daemon remains online.
-	# Only a successful fetch is allowed to change the persistent version pin.
+	# Only a successful fetch is allowed to change the persistent version setting.
 	if ! "$FETCHER" "$TAILSCALE_VERSION"; then
-		die "candidate $TAILSCALE_VERSION failed verification; $CURRENT_VERSION remains active and pinned"
+		die "candidate $TAILSCALE_VERSION failed verification; $CURRENT_VERSION remains active"
 	fi
 
 	if ! uci -q set "tailscale-ram.main.version=$TAILSCALE_VERSION" ||
+	   ! uci -q set "tailscale-ram.main.pinned=$VERSION_PINNED" ||
 	   ! uci -q commit tailscale-ram; then
-		"$FETCHER" "$CURRENT_VERSION" >/dev/null 2>&1 || true
-		die "could not commit the new version pin; restored the old RAM binaries"
+		restore_previous_update_state
+		die "could not commit the new version setting; restored the old RAM binaries"
+	fi
+else
+	CONFIGURED_VERSION="$(uci -q get tailscale-ram.main.version || true)"
+	CONFIGURED_PINNED="$(uci -q get tailscale-ram.main.pinned || true)"
+	if [ "$CONFIGURED_VERSION" != "$TAILSCALE_VERSION" ] ||
+	   [ "$CONFIGURED_PINNED" != "$VERSION_PINNED" ]; then
+		uci -q set "tailscale-ram.main.version=$TAILSCALE_VERSION"
+		uci -q set "tailscale-ram.main.pinned=$VERSION_PINNED"
+		uci -q commit tailscale-ram
+	fi
+	if [ -n "$MIGRATED_FROM_PIN" ]; then
+		echo "Migrated version setting from legacy pin $MIGRATED_FROM_PIN to 'latest' (updates on reboot; run --update X.Y.Z to pin)."
+	fi
+	if ! "$FETCHER" "$TAILSCALE_VERSION"; then
+		echo "WARNING: could not fetch Tailscale $TAILSCALE_VERSION immediately; the procd service will retry in the background." >&2
 	fi
 fi
 
 if "$INIT_SCRIPT" running >/dev/null 2>&1; then
 	if ! "$INIT_SCRIPT" restart; then
 		if [ "$ACTION" = "update" ]; then
-			uci -q set "tailscale-ram.main.version=$CURRENT_VERSION" || true
-			uci -q commit tailscale-ram || true
-			"$FETCHER" "$CURRENT_VERSION" >/dev/null 2>&1 || true
+			restore_previous_update_state
 			"$INIT_SCRIPT" restart >/dev/null 2>&1 || true
 			die "service restart failed; attempted rollback to $CURRENT_VERSION"
 		fi
@@ -1346,14 +1676,15 @@ if "$INIT_SCRIPT" running >/dev/null 2>&1; then
 else
 	if ! "$INIT_SCRIPT" start; then
 		if [ "$ACTION" = "update" ]; then
-			uci -q set "tailscale-ram.main.version=$CURRENT_VERSION" || true
-			uci -q commit tailscale-ram || true
-			"$FETCHER" "$CURRENT_VERSION" >/dev/null 2>&1 || true
-			die "service start failed; restored the old pin and RAM binaries"
+			restore_previous_update_state
+			die "service start failed; restored the old setting and RAM binaries"
 		fi
 		die "service start failed"
 	fi
 fi
+
+INSTALLED_VERSION="$(read_installed_version)"
+[ -z "$INSTALLED_VERSION" ] || write_last_version "$MANAGED_STATE_DIR" "$INSTALLED_VERSION"
 
 if [ "$RUN_DEFAULT_UP" = "1" ]; then
 	echo "Waiting for the RAM-resident Tailscale daemon to become ready..."
@@ -1376,6 +1707,8 @@ if [ "$RUN_DEFAULT_UP" = "1" ]; then
 
 	uci -q set tailscale-ram.main.default_up_done='1'
 	uci -q commit tailscale-ram
+	INSTALLED_VERSION="$(read_installed_version)"
+	[ -z "$INSTALLED_VERSION" ] || write_last_version "$MANAGED_STATE_DIR" "$INSTALLED_VERSION"
 fi
 
 GRO_STATUS="disabled"
@@ -1387,19 +1720,42 @@ if [ "$WANT_UDP_GRO" = "1" ]; then
 	fi
 fi
 
+for shadow_bin in /usr/sbin/tailscale /usr/sbin/tailscaled; do
+	if [ -e "$shadow_bin" ] || [ -L "$shadow_bin" ]; then
+		shadow_target="$(readlink "$shadow_bin" 2>/dev/null || true)"
+		case "$shadow_target" in
+			/tmp/tailscale | /tmp/tailscaled) ;;
+			*)
+				echo "WARNING: $shadow_bin exists and precedes /usr/bin in OpenWrt's default PATH; remove or rename it so 'tailscale' uses /tmp/tailscale." >&2
+				;;
+		esac
+	fi
+done
+
 echo
 echo "Installer revision: $INSTALLER_VERSION"
 if [ "$ACTION" = "update" ]; then
 	echo "Updated the procd-managed Tailscale RAM runtime."
-	if [ "$CURRENT_VERSION" = "$TAILSCALE_VERSION" ]; then
+	if [ "$CURRENT_VERSION" = "latest" ] && [ "$TAILSCALE_VERSION" = "latest" ]; then
+		if [ -n "$PREVIOUS_INSTALLED_VERSION" ] && [ -n "$INSTALLED_VERSION" ] &&
+		   [ "$PREVIOUS_INSTALLED_VERSION" != "$INSTALLED_VERSION" ]; then
+			echo "Active release: $PREVIOUS_INSTALLED_VERSION -> $INSTALLED_VERSION (tracking latest)"
+		else
+			echo "Already tracking latest (${INSTALLED_VERSION:-pending}); the service was refreshed."
+		fi
+	elif [ "$CURRENT_VERSION" = "$TAILSCALE_VERSION" ]; then
 		echo "Version $TAILSCALE_VERSION was already pinned; the service was refreshed."
 	else
-		echo "Version pin: $CURRENT_VERSION -> $TAILSCALE_VERSION"
+		echo "Version setting: $CURRENT_VERSION -> $TAILSCALE_VERSION"
 	fi
 else
 	echo "Installed or repaired the procd-managed Tailscale RAM runtime."
 fi
-echo "Pinned official stable version: $TAILSCALE_VERSION"
+if [ "$TAILSCALE_VERSION" = "latest" ]; then
+	echo "Official stable version: ${INSTALLED_VERSION:-pending download} (tracking: latest; updates on reboot/restart)"
+else
+	echo "Pinned official stable version: $TAILSCALE_VERSION"
+fi
 echo "Package manager: $PACKAGE_MANAGER"
 echo "UDP GRO forwarding: $GRO_STATUS"
 echo "Follow startup with: logread -f -e tailscale-ram -e tailscaled"
