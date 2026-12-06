@@ -13,7 +13,7 @@
 
 set -eu
 
-INSTALLER_VERSION="2026.12.05-1"
+INSTALLER_VERSION="2026.12.05-2"
 DEFAULT_TAILSCALE_VERSION="${TAILSCALE_VERSION:-latest}"
 INIT_SCRIPT="/etc/init.d/tailscale"
 FETCHER="/usr/libexec/tailscale-ram-fetch"
@@ -73,9 +73,11 @@ Options:
 
   --enable-udp-gro
       Install ethtool, enable Tailscale's recommended UDP GRO forwarding
-      settings on the active IPv4 egress device, and reapply them after boot
-      and OpenWrt interface events. Once enabled, this setting stays enabled
-      in /etc/config/tailscale-ram.
+      settings on the active IPv4/IPv6 egress device(s) and their underlying
+      physical/VLAN device(s) (for example, both pppoe-wan and its backing
+      Ethernet device), and reapply them after boot and OpenWrt interface
+      events. Once enabled, this setting stays enabled in
+      /etc/config/tailscale-ram.
 
   --version
       Print the installer revision and exit.
@@ -932,9 +934,21 @@ EOF
 cat > "$GRO_HELPER" <<'EOF'
 #!/bin/sh
 # tailscale-ram-managed
-# Apply Tailscale's Linux UDP forwarding offloads to the current IPv4 egress.
+# Apply Tailscale's Linux UDP forwarding offloads to the active IPv4/IPv6 egress
+# device(s) and their underlying lower physical/VLAN device(s) (e.g. pppoe-wan
+# and its backing Ethernet port).
 
 set -u
+
+SYSFS_NET="/sys/class/net"
+TARGET_DEVS=""
+PENDING_DEVS=""
+CHANGED_DEVS=""
+ALREADY_DEVS=""
+UNSUPPORTED_DEVS=""
+FAILED_DEVS=""
+SAW_TAILSCALE_ROUTE=0
+UBUS_IFACE_DUMP=""
 
 log() {
 	logger -t tailscale-ram "$*"
@@ -948,72 +962,363 @@ command -v ethtool >/dev/null 2>&1 || {
 	exit 1
 }
 
-find_egress_device() {
-	ROUTE_RESULT="$(ip -4 route get 8.8.8.8 2>/dev/null || true)"
-	NETDEV="$(printf '%s\n' "$ROUTE_RESULT" | awk '
+command -v ip >/dev/null 2>&1 || {
+	log "UDP GRO is enabled in configuration, but ip is not installed"
+	exit 1
+}
+
+is_safe_dev_name() {
+	case "$1" in
+		"" | *[!A-Za-z0-9_.:+-]* | .* | *..* | lo | tailscale | tailscale[0-9]*)
+			return 1
+			;;
+	esac
+	return 0
+}
+
+add_target_dev() {
+	cand="${1%%@*}"
+	is_safe_dev_name "$cand" || return 1
+	[ -d "$SYSFS_NET/$cand" ] || return 1
+	case " $TARGET_DEVS " in
+		*" $cand "*) return 0 ;;
+	esac
+	TARGET_DEVS="${TARGET_DEVS:+$TARGET_DEVS }$cand"
+	PENDING_DEVS="${PENDING_DEVS:+$PENDING_DEVS }$cand"
+	return 0
+}
+
+add_lower_dev() {
+	cand="${1%%@*}"
+	parent_is_bridge="${2:-0}"
+	is_safe_dev_name "$cand" || return 0
+	[ -d "$SYSFS_NET/$cand" ] || return 0
+	if [ "$parent_is_bridge" = "1" ]; then
+		# When the default route traverses a bridge (e.g. bypass router on
+		# br-lan), skip wireless AP links and virtual container veth peers.
+		[ ! -d "$SYSFS_NET/$cand/wireless" ] && [ ! -d "$SYSFS_NET/$cand/phy80211" ] || return 0
+		if grep -qx 'DEVTYPE=veth' "$SYSFS_NET/$cand/uevent" 2>/dev/null; then
+			return 0
+		fi
+		case "$cand" in
+			veth* | docker* | virbr*) return 0 ;;
+		esac
+	fi
+	add_target_dev "$cand" || true
+}
+
+extract_route_devs() {
+	awk '
+		$1 == "unreachable" || $1 == "blackhole" || $1 == "prohibit" || $1 == "throw" || $1 == "local" { next }
 		{
 			for (i = 1; i <= NF; i++) {
 				if ($i == "dev" && (i + 1) <= NF) {
 					print $(i + 1)
-					exit
 				}
 			}
-		}')"
+		}
+	'
+}
 
-	if [ -z "$NETDEV" ]; then
-		NETDEV="$(ip -4 route show default 2>/dev/null | awk '
-			{
-				for (i = 1; i <= NF; i++) {
-					if ($i == "dev" && (i + 1) <= NF) {
-						print $(i + 1)
-						exit
+find_egress_devices_family() {
+	family="$1"
+	probe_ip="$2"
+	found_any=0
+
+	route_out="$(ip "-$family" route get "$probe_ip" 2>/dev/null || true)"
+	for raw_dev in $(printf '%s\n' "$route_out" | extract_route_devs); do
+		cand="${raw_dev%%@*}"
+		case "$cand" in
+			tailscale | tailscale[0-9]*)
+				SAW_TAILSCALE_ROUTE=1
+				continue
+				;;
+		esac
+		if add_target_dev "$cand"; then
+			found_any=1
+		fi
+	done
+
+	if [ "$found_any" = "0" ]; then
+		route_out="$(ip "-$family" route show table main default 2>/dev/null || true)"
+		if [ -z "$route_out" ]; then
+			route_out="$(ip "-$family" route show default 2>/dev/null || true)"
+		fi
+		for raw_dev in $(printf '%s\n' "$route_out" | extract_route_devs); do
+			cand="${raw_dev%%@*}"
+			case "$cand" in
+				tailscale | tailscale[0-9]*)
+					SAW_TAILSCALE_ROUTE=1
+					continue
+					;;
+			esac
+			add_target_dev "$cand" || true
+		done
+	fi
+}
+
+find_ubus_backing_devs() {
+	[ -n "$UBUS_IFACE_DUMP" ] || return 0
+	printf '%s\n' "$UBUS_IFACE_DUMP" | awk -v target="$1" '
+		BEGIN { depth = 0; in_str = 0; esc = 0; cur_l3 = ""; cur_dev = ""; cur_up = "" }
+		{
+			line = $0
+			d_before = depth
+			n = length(line)
+			for (i = 1; i <= n; i++) {
+				c = substr(line, i, 1)
+				if (esc) { esc = 0; continue }
+				if (c == "\\") { if (in_str) esc = 1; continue }
+				if (c == "\"") { in_str = !in_str; continue }
+				if (!in_str) {
+					if (c == "{") {
+						depth++
+						if (depth == 2) { cur_l3 = ""; cur_dev = ""; cur_up = "" }
+					} else if (c == "}") {
+						if (depth == 2 && cur_l3 == target && cur_dev != "" && cur_dev != target && cur_up != "false") {
+							print cur_dev
+						}
+						depth--
 					}
 				}
-			}')"
+			}
+			if (d_before == 2 && depth == 2) {
+				if (match(line, /^[ \t]*"l3_device"[ \t]*:[ \t]*"[^"]+"/)) {
+					s = substr(line, RSTART, RLENGTH)
+					sub(/^.*:[ \t]*"/, "", s)
+					sub(/"$/, "", s)
+					cur_l3 = s
+				} else if (match(line, /^[ \t]*"device"[ \t]*:[ \t]*"[^"]+"/)) {
+					s = substr(line, RSTART, RLENGTH)
+					sub(/^.*:[ \t]*"/, "", s)
+					sub(/"$/, "", s)
+					cur_dev = s
+				} else if (match(line, /^[ \t]*"up"[ \t]*:[ \t]*(true|false)/)) {
+					s = substr(line, RSTART, RLENGTH)
+					sub(/^.*:[ \t]*/, "", s)
+					cur_up = s
+				}
+			}
+		}
+	'
+}
+
+resolve_uci_iface_devs() {
+	cur_iface="$1"
+	hops=0
+	while [ -n "$cur_iface" ] && [ "$hops" -lt 4 ]; do
+		case "$cur_iface" in
+			*[!A-Za-z0-9_]*) return 0 ;;
+		esac
+		hops=$((hops + 1))
+		val="$(uci -q get "network.${cur_iface}.device" 2>/dev/null || true)"
+		if [ -z "$val" ]; then
+			val="$(uci -q get "network.${cur_iface}.ifname" 2>/dev/null || true)"
+		fi
+		[ -n "$val" ] || return 0
+		next_iface=""
+		for token in $val; do
+			case "$token" in
+				@*) next_iface="${token#@}" ;;
+				*) printf '%s\n' "$token" ;;
+			esac
+		done
+		cur_iface="$next_iface"
+	done
+}
+
+find_uci_backing_devs() {
+	dev_name="$1"
+	case "$dev_name" in
+		pppoe-*) resolve_uci_iface_devs "${dev_name#pppoe-}" ;;
+		ppp-*)   resolve_uci_iface_devs "${dev_name#ppp-}" ;;
+		pptp-*)  resolve_uci_iface_devs "${dev_name#pptp-}" ;;
+		l2tp-*)  resolve_uci_iface_devs "${dev_name#l2tp-}" ;;
+		3g-*)    resolve_uci_iface_devs "${dev_name#3g-}" ;;
+	esac
+	if [ -n "${INTERFACE:-}" ] && [ "${DEVICE:-}" = "$dev_name" ]; then
+		resolve_uci_iface_devs "$INTERFACE"
+	fi
+}
+
+expand_lower_devices() {
+	if command -v ubus >/dev/null 2>&1; then
+		UBUS_IFACE_DUMP="$(ubus call network.interface dump 2>/dev/null || true)"
 	fi
 
-	[ -n "$NETDEV" ]
+	depth_guard=0
+	while [ -n "$PENDING_DEVS" ] && [ "$depth_guard" -lt 32 ]; do
+		depth_guard=$((depth_guard + 1))
+		current_batch="$PENDING_DEVS"
+		PENDING_DEVS=""
+		for dev in $current_batch; do
+			is_bridge=0
+			[ -d "$SYSFS_NET/$dev/bridge" ] && is_bridge=1
+
+			# 1. OpenWrt netifd backing device (PPPoE including custom pppname, L2TP, PPTP, etc.)
+			for lower_dev in $(find_ubus_backing_devs "$dev"); do
+				add_lower_dev "$lower_dev" "$is_bridge"
+			done
+
+			# 2. UCI fallback for PPP/tunnel interfaces and the current hotplug interface
+			for lower_dev in $(find_uci_backing_devs "$dev"); do
+				add_lower_dev "$lower_dev" "$is_bridge"
+			done
+
+			# 3. Kernel sysfs lower_* links (VLAN, QinQ, macvlan, DSA slave->conduit, bond, bridge)
+			found_sysfs_lower=0
+			for lower_link in "$SYSFS_NET/$dev"/lower_*; do
+				[ -e "$lower_link" ] || [ -L "$lower_link" ] || continue
+				found_sysfs_lower=1
+				lower_target="$(readlink "$lower_link" 2>/dev/null || true)"
+				if [ -n "$lower_target" ]; then
+					lower_name="${lower_target##*/}"
+				else
+					lower_name="${lower_link##*/lower_}"
+				fi
+				add_lower_dev "$lower_name" "$is_bridge"
+			done
+
+			# 4. Kernel sysfs iflink fallback when lower_* is absent
+			if [ "$found_sysfs_lower" = "0" ] &&
+			   [ -r "$SYSFS_NET/$dev/ifindex" ] && [ -r "$SYSFS_NET/$dev/iflink" ] &&
+			   ! grep -qx 'DEVTYPE=veth' "$SYSFS_NET/$dev/uevent" 2>/dev/null; then
+				dev_idx="$(sed -n '1p' "$SYSFS_NET/$dev/ifindex" 2>/dev/null || true)"
+				dev_link="$(sed -n '1p' "$SYSFS_NET/$dev/iflink" 2>/dev/null || true)"
+				case "$dev_idx:$dev_link" in
+					"" | *[!0-9:]* | :* | *:) ;;
+					*)
+						if [ "$dev_link" != "$dev_idx" ]; then
+							for peer_dir in "$SYSFS_NET"/*; do
+								[ -r "$peer_dir/ifindex" ] || continue
+								peer_idx="$(sed -n '1p' "$peer_dir/ifindex" 2>/dev/null || true)"
+								if [ "$peer_idx" = "$dev_link" ]; then
+									add_lower_dev "${peer_dir##*/}" "$is_bridge"
+									break
+								fi
+							done
+						fi
+						;;
+				esac
+			fi
+		done
+	done
 }
 
-if ! find_egress_device; then
-	log "UDP GRO deferred: no IPv4 egress device is currently routable"
+feature_state() {
+	printf '%s\n' "$1" | awk -v key="$2:" '$1 == key { print $2; exit }'
+}
+
+feature_is_fixed() {
+	printf '%s\n' "$1" | awk -v key="$2:" '
+		BEGIN { found = 0 }
+		$1 == key {
+			for (i = 3; i <= NF; i++) {
+				if ($i == "[fixed]") { found = 1; break }
+			}
+			exit
+		}
+		END { exit !found }
+	'
+}
+
+apply_gro_to_device() {
+	netdev="$1"
+
+	features="$(ethtool -k "$netdev" 2>/dev/null)" || {
+		FAILED_DEVS="${FAILED_DEVS:+$FAILED_DEVS }$netdev"
+		log "UDP GRO warning: could not read offload features on $netdev"
+		return 1
+	}
+
+	fwd_state="$(feature_state "$features" rx-udp-gro-forwarding)"
+	list_state="$(feature_state "$features" rx-gro-list)"
+
+	if [ -z "$fwd_state" ]; then
+		UNSUPPORTED_DEVS="${UNSUPPORTED_DEVS:+$UNSUPPORTED_DEVS }$netdev"
+		return 2
+	fi
+
+	if [ "$fwd_state" = "on" ] && { [ "$list_state" = "off" ] || [ -z "$list_state" ]; }; then
+		ALREADY_DEVS="${ALREADY_DEVS:+$ALREADY_DEVS }$netdev"
+		return 3
+	fi
+
+	if [ "$fwd_state" != "on" ] && feature_is_fixed "$features" rx-udp-gro-forwarding; then
+		UNSUPPORTED_DEVS="${UNSUPPORTED_DEVS:+$UNSUPPORTED_DEVS }$netdev"
+		return 2
+	fi
+
+	if [ "$list_state" = "on" ] && feature_is_fixed "$features" rx-gro-list; then
+		UNSUPPORTED_DEVS="${UNSUPPORTED_DEVS:+$UNSUPPORTED_DEVS }$netdev"
+		return 2
+	fi
+
+	change_args=""
+	[ "$fwd_state" = "on" ] || change_args="$change_args rx-udp-gro-forwarding on"
+	[ "$list_state" != "on" ] || change_args="$change_args rx-gro-list off"
+
+	# shellcheck disable=SC2086
+	if ! ethtool_error="$(ethtool -K "$netdev" $change_args 2>&1)"; then
+		ethtool_error="$(printf '%s\n' "$ethtool_error" | awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }')"
+		UNSUPPORTED_DEVS="${UNSUPPORTED_DEVS:+$UNSUPPORTED_DEVS }$netdev"
+		log "UDP GRO skipped on $netdev: $ethtool_error"
+		return 2
+	fi
+
+	features="$(ethtool -k "$netdev" 2>/dev/null)" || features=""
+	fwd_state="$(feature_state "$features" rx-udp-gro-forwarding)"
+	list_state="$(feature_state "$features" rx-gro-list)"
+	if [ "$fwd_state" != "on" ] || { [ -n "$list_state" ] && [ "$list_state" != "off" ]; }; then
+		FAILED_DEVS="${FAILED_DEVS:+$FAILED_DEVS }$netdev"
+		log "UDP GRO verification failed on $netdev (rx-udp-gro-forwarding=${fwd_state:-?}, rx-gro-list=${list_state:-?})"
+		return 1
+	fi
+
+	CHANGED_DEVS="${CHANGED_DEVS:+$CHANGED_DEVS }$netdev"
+	return 0
+}
+
+find_egress_devices_family 4 8.8.8.8
+find_egress_devices_family 6 2001:4860:4860::8888
+
+if [ -z "$TARGET_DEVS" ]; then
+	if [ "$SAW_TAILSCALE_ROUTE" = "1" ]; then
+		log "UDP GRO refused: active egress routes resolve only through Tailscale"
+	else
+		log "UDP GRO deferred: no IPv4 or IPv6 egress device is currently routable"
+	fi
 	exit 1
 fi
 
-if [ "$NETDEV" = "tailscale0" ]; then
-	log "UDP GRO refused: the IPv4 egress route unexpectedly resolves through tailscale0"
-	exit 1
-fi
+expand_lower_devices
 
-FEATURES="$(ethtool -k "$NETDEV" 2>/dev/null)" || {
-	log "UDP GRO unsupported: could not read offload features on $NETDEV"
-	exit 1
-}
+for target_dev in $TARGET_DEVS; do
+	apply_gro_to_device "$target_dev" || true
+done
 
-if printf '%s\n' "$FEATURES" | grep -q '^rx-udp-gro-forwarding:[[:space:]]*on' &&
-   printf '%s\n' "$FEATURES" | grep -q '^rx-gro-list:[[:space:]]*off'; then
+if [ -n "$CHANGED_DEVS" ]; then
+	summary="enabled UDP GRO forwarding (rx-udp-gro-forwarding=on, rx-gro-list=off) on: $CHANGED_DEVS"
+	[ -z "$UNSUPPORTED_DEVS" ] || summary="$summary (unsupported/fixed: $UNSUPPORTED_DEVS)"
+	[ -z "$FAILED_DEVS" ] || summary="$summary (failed: $FAILED_DEVS)"
+	log "$summary"
 	exit 0
 fi
 
-if ! ETHTOOL_ERROR="$(ethtool -K "$NETDEV" \
-	rx-udp-gro-forwarding on rx-gro-list off 2>&1)"; then
-	log "UDP GRO unsupported on $NETDEV: $ETHTOOL_ERROR"
-	exit 1
+if [ -n "$ALREADY_DEVS" ]; then
+	exit 0
 fi
 
-FEATURES="$(ethtool -k "$NETDEV" 2>/dev/null)" || FEATURES=""
-if ! printf '%s\n' "$FEATURES" | grep -q '^rx-udp-gro-forwarding:[[:space:]]*on' ||
-   ! printf '%s\n' "$FEATURES" | grep -q '^rx-gro-list:[[:space:]]*off'; then
-	log "UDP GRO verification failed on $NETDEV after ethtool reported success"
-	exit 1
-fi
-
-log "enabled rx-udp-gro-forwarding and disabled rx-gro-list on $NETDEV"
+log "UDP GRO unsupported on all detected egress/lower devices: $TARGET_DEVS"
+exit 1
 EOF
 
 cat > "$GRO_HOTPLUG" <<'EOF'
 #!/bin/sh
 # tailscale-ram-managed
+
+[ "${INTERFACE:-}" = "loopback" ] && exit 0
+[ "${DEVICE:-}" = "lo" ] && exit 0
 
 case "${ACTION:-}" in
 	ifup | ifupdate)
